@@ -12,7 +12,8 @@
  *   yunxiao api <method> <endpoint>   直接调用 API
  */
 
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { getAllTools } from './dist/tool-registry/index.js';
 import { handleToolRequest } from './dist/tool-handlers/index.js';
 import { yunxiaoRequest } from './dist/common/utils.js';
@@ -176,6 +177,35 @@ function parseDevopsResource(input) {
     };
   }
 
+  const projexWorkitemInProject = path.match(/\/projex\/project\/([^/]+)\/(req|task|bug|workitem)\/([^/]+)$/i);
+  if (projexWorkitemInProject) {
+    return {
+      kind: 'projex-workitem',
+      module: '项目管理',
+      tool: 'get_work_item',
+      label: 'Projex 工作项',
+      projectId: decodeURIComponent(projexWorkitemInProject[1]),
+      args: ({ organizationId }) => ({
+        organizationId,
+        workItemId: decodeURIComponent(projexWorkitemInProject[3])
+      })
+    };
+  }
+
+  const projexWorkitem = path.match(/\/projex\/workitem\/([^/]+)$/i);
+  if (projexWorkitem) {
+    return {
+      kind: 'projex-workitem',
+      module: '项目管理',
+      tool: 'get_work_item',
+      label: 'Projex 工作项',
+      args: ({ organizationId }) => ({
+        organizationId,
+        workItemId: decodeURIComponent(projexWorkitem[1])
+      })
+    };
+  }
+
   const projexProject = path.match(/\/projex\/project\/([^/]+)$/);
   if (projexProject) {
     return {
@@ -277,32 +307,218 @@ async function executeTool(toolName, args) {
   return handleToolRequest(request);
 }
 
+function selectExactProjectMatch(projects, target) {
+  const normalized = (target || '').trim().toLowerCase();
+  if (!normalized || !Array.isArray(projects)) {
+    return null;
+  }
+  const exactMatches = projects.filter(item =>
+    String(item?.id || '').toLowerCase() === normalized ||
+    String(item?.name || '').trim().toLowerCase() === normalized ||
+    String(item?.customCode || '').trim().toLowerCase() === normalized
+  );
+  if (exactMatches.length === 1) {
+    return exactMatches[0];
+  }
+  if (exactMatches.length > 1) {
+    const summary = exactMatches.map(item => `${item.name}(${item.id})`).join(', ');
+    throw new Error(`项目标识 "${target}" 命中多个同名/同代号项目，请改用明确的 projectId 或链接: ${summary}`);
+  }
+  return null;
+}
+
 async function resolveProjexProject(target, organizationId) {
   const resource = parseDevopsResource(target);
   if (resource?.kind === 'projex-project') {
     const result = await executeTool('get_project', resource.args({ organizationId }));
     return parseToolTextResult(result);
   }
+  if (resource?.kind === 'projex-workitem' && resource.projectId) {
+    const result = await executeTool('get_project', { organizationId, id: resource.projectId });
+    return parseToolTextResult(result);
+  }
 
-  const result = await executeTool('get_project', { organizationId, id: target });
-  return parseToolTextResult(result);
+  let getProjectError = null;
+  try {
+    const result = await executeTool('get_project', { organizationId, id: target });
+    const parsed = parseToolTextResult(result);
+    if (parsed?.id) {
+      return parsed;
+    }
+  } catch (e) {
+    getProjectError = e;
+  }
+
+  const searchResult = await executeTool('search_projects', {
+    organizationId,
+    name: target,
+    perPage: 50
+  });
+  const rawProjects = parseToolTextResult(searchResult);
+  const projects = Array.isArray(rawProjects)
+    ? rawProjects
+    : (rawProjects?.items || rawProjects?.projects || rawProjects?.result || []);
+  const matched = selectExactProjectMatch(projects, target);
+  if (matched) {
+    return matched;
+  }
+
+  const candidates = projects.slice(0, 5).map(item => `${item.name}(${item.id})`).join(', ');
+  const hint = candidates ? `；候选项目: ${candidates}` : '';
+  throw new Error(`未找到唯一匹配的项目 "${target}"${hint}${getProjectError ? ` (${getProjectError.message})` : ''}`);
 }
 
-async function resolveWorkItemTypeId(organizationId, projectId, category) {
+function selectWorkItemType(types, { projectId = '', category = 'Task', workitemTypeName = '' } = {}) {
+  if (!Array.isArray(types) || types.length === 0) {
+    throw new Error(`项目 ${projectId} 下未找到 category=${category} 的工作项类型`);
+  }
+  const desiredName = String(workitemTypeName || '').trim().toLowerCase();
+  if (desiredName) {
+    const named = types.find(item =>
+      String(item?.name || '').trim().toLowerCase() === desiredName ||
+      String(item?.nameEn || '').trim().toLowerCase() === desiredName
+    );
+    if (!named?.id) {
+      const available = types.map(item => `${item.name}(${item.id})`).join(', ');
+      throw new Error(`项目 ${projectId} 在 category=${category} 下未找到类型 "${workitemTypeName}"；可选类型: ${available}`);
+    }
+    return named;
+  }
+  const preferred = types.find(item => item.defaultType) || types[0];
+  if (!preferred?.id) {
+    throw new Error(`项目 ${projectId} 的工作项类型缺少 id`);
+  }
+  return preferred;
+}
+
+async function resolveWorkItemType(organizationId, projectId, category, workitemTypeName) {
   const result = await executeTool('list_work_item_types', {
     organizationId,
     projectId,
     category
   });
   const types = parseToolTextResult(result);
-  if (!Array.isArray(types) || types.length === 0) {
-    throw new Error(`项目 ${projectId} 下未找到 category=${category} 的工作项类型`);
+  return selectWorkItemType(types, { projectId, category, workitemTypeName });
+}
+
+function selectExactMemberMatch(members, assigneeName) {
+  const target = String(assigneeName || '').trim();
+  if (!target || !Array.isArray(members)) {
+    throw new Error('assignedToName 不能为空');
   }
-  const preferred = types.find(item => item.defaultType) || types[0];
-  if (!preferred?.id) {
-    throw new Error(`项目 ${projectId} 的工作项类型缺少 id`);
+  const exact = members.filter(item =>
+    [item?.name, item?.memberName, item?.nickName]
+      .some(val => val && String(val).trim() === target)
+  );
+  if (exact.length === 1 && exact[0]?.userId) {
+    return exact[0].userId;
   }
-  return preferred.id;
+  if (exact.length > 1) {
+    throw new Error(`负责人姓名 "${target}" 命中多名组织成员，请改传明确的 assignedTo (userId)`);
+  }
+  throw new Error(`未在当前组织中找到姓名为 "${target}" 的成员，请确认姓名或直接传 assignedTo (userId)`);
+}
+
+async function resolveAssigneeUserId(payload, organizationId) {
+  if (payload.assignedTo) {
+    return payload.assignedTo;
+  }
+  if (!payload.assignedToName) {
+    return undefined;
+  }
+  const result = await executeTool('search_organization_members', {
+    organizationId,
+    query: payload.assignedToName,
+    perPage: 50
+  });
+  const rawMembers = parseToolTextResult(result);
+  const members = Array.isArray(rawMembers)
+    ? rawMembers
+    : (rawMembers?.items || rawMembers?.members || rawMembers?.result || []);
+  return selectExactMemberMatch(members, payload.assignedToName);
+}
+
+function normalizeCustomFieldValues(rawCustomFieldValues, fieldConfigs = []) {
+  const fields = Array.isArray(fieldConfigs)
+    ? fieldConfigs
+    : (fieldConfigs?.fields || []);
+  const customFields = fields.filter(field => field && field.type !== 'NativeField');
+  const byKey = new Map();
+  const byName = new Map();
+
+  for (const field of customFields) {
+    const key = field.id || field.identifier;
+    if (key) {
+      byKey.set(key, field);
+    }
+    if (field.identifier && field.identifier !== key) {
+      byKey.set(field.identifier, field);
+    }
+    if (field.name) {
+      const existing = byName.get(field.name) || [];
+      existing.push(field);
+      byName.set(field.name, existing);
+    }
+  }
+
+  const normalized = {};
+  if (rawCustomFieldValues && typeof rawCustomFieldValues === 'object' && !Array.isArray(rawCustomFieldValues)) {
+    for (const [rawKey, rawVal] of Object.entries(rawCustomFieldValues)) {
+      let field = byKey.get(rawKey);
+      if (!field && byName.get(rawKey)?.length === 1) {
+        field = byName.get(rawKey)[0];
+      }
+      const canonicalKey = field ? (field.id || field.identifier || rawKey) : rawKey;
+      if (field && Array.isArray(field.options) && field.options.length > 0 && typeof rawVal === 'string') {
+        const valLower = rawVal.trim().toLowerCase();
+        const option = field.options.find(opt =>
+          opt?.id === rawVal ||
+          String(opt?.value || '').trim().toLowerCase() === valLower ||
+          String(opt?.displayValue || '').trim().toLowerCase() === valLower ||
+          String(opt?.valueEn || '').trim().toLowerCase() === valLower
+        );
+        if (!option) {
+          const validOptions = field.options
+            .map(opt => `${opt.displayValue || opt.value}(${opt.id})`)
+            .join(', ');
+          throw new Error(`字段 "${field.name}" (${canonicalKey}) 的值 "${rawVal}" 无效；可选值: ${validOptions}`);
+        }
+        normalized[canonicalKey] = option.id;
+      } else {
+        normalized[canonicalKey] = rawVal;
+      }
+    }
+  }
+
+  for (const field of customFields) {
+    if (!field.required) continue;
+    const key = field.id || field.identifier;
+    if (!key) continue;
+    const current = normalized[key];
+    if (current !== undefined && current !== null && current !== '') continue;
+    if (field.defaultValue !== undefined && field.defaultValue !== null && field.defaultValue !== '') {
+      normalized[key] = field.defaultValue;
+      continue;
+    }
+    const validOptions = Array.isArray(field.options) && field.options.length > 0
+      ? `；可选值: ${field.options.map(opt => `${opt.displayValue || opt.value}(${opt.id})`).join(', ')}`
+      : '';
+    throw new Error(`缺少必填自定义字段 "${field.name}" (customFieldValues.${key})${validOptions}`);
+  }
+
+  return Object.keys(normalized).length > 0 ? normalized : undefined;
+}
+
+function buildProjexWorkItemUrl(projectId, category, workItemId) {
+  if (!projectId || !workItemId) return null;
+  const catLower = String(category || '').trim().toLowerCase();
+  const segmentMap = {
+    req: 'req',
+    task: 'task',
+    bug: 'bug'
+  };
+  const segment = segmentMap[catLower] || 'workitem';
+  return `https://devops.aliyun.com/projex/project/${encodeURIComponent(projectId)}/${segment}/${encodeURIComponent(workItemId)}`;
 }
 
 // 命令: list
@@ -513,7 +729,7 @@ async function cmdCreateWorkItem(args) {
   });
 
   if (!target) {
-    console.log('用法: yunxiao create-work-item [--dry-run] <Projex项目链接|projectId> <JSON|@file>');
+    console.log('用法: yunxiao create-work-item [--dry-run] <Projex项目链接|projectId|项目名> <JSON|@file>');
     console.log('示例: yunxiao create-work-item https://devops.aliyun.com/projex/project/xxxx @/tmp/workitem.json');
     return;
   }
@@ -524,12 +740,14 @@ async function cmdCreateWorkItem(args) {
       payload = loadJsonArgument(payloadArg);
     } catch (e) {
       console.error(`JSON 解析错误: ${e.message}`);
+      process.exitCode = 1;
       return;
     }
   }
 
   if (!payload.subject) {
     console.error('create-work-item 需要 payload.subject');
+    process.exitCode = 1;
     return;
   }
 
@@ -537,14 +755,41 @@ async function cmdCreateWorkItem(args) {
     const organizationId = payload.organizationId || await getCurrentOrganizationId();
     const project = await resolveProjexProject(target, organizationId);
     const category = payload.category || 'Task';
-    const workitemTypeId = payload.workitemTypeId || await resolveWorkItemTypeId(organizationId, project.id, category);
+    let workitemTypeId = payload.workitemTypeId;
+    let workitemTypeLabel = workitemTypeId;
+    if (!workitemTypeId) {
+      const resolvedType = await resolveWorkItemType(
+        organizationId,
+        project.id,
+        category,
+        payload.workitemTypeName
+      );
+      workitemTypeId = resolvedType.id;
+      workitemTypeLabel = `${resolvedType.name} (${resolvedType.id})`;
+    }
+
+    const assignedTo = await resolveAssigneeUserId(payload, organizationId);
+
+    let fieldConfigs = [];
+    try {
+      const fieldConfigResult = await executeTool('get_work_item_type_field_config', {
+        organizationId,
+        projectId: project.id,
+        workItemTypeId: workitemTypeId
+      });
+      fieldConfigs = parseToolTextResult(fieldConfigResult);
+    } catch {
+      fieldConfigs = [];
+    }
+    const customFieldValues = normalizeCustomFieldValues(payload.customFieldValues, fieldConfigs);
+
     const createPayload = {
       organizationId,
       spaceId: payload.spaceId || project.id,
       subject: payload.subject,
       workitemTypeId,
-      assignedTo: payload.assignedTo,
-      customFieldValues: payload.customFieldValues,
+      assignedTo,
+      customFieldValues,
       description: payload.description,
       formatType: payload.formatType,
       labels: payload.labels,
@@ -559,7 +804,7 @@ async function cmdCreateWorkItem(args) {
     Object.keys(createPayload).forEach(key => createPayload[key] === undefined && delete createPayload[key]);
 
     console.log(`目标项目: ${project.name} (${project.id})`);
-    console.log(`工作项类型: ${category} -> ${workitemTypeId}`);
+    console.log(`工作项类型: ${category} -> ${workitemTypeLabel}`);
     console.log(`创建参数: ${JSON.stringify(createPayload, null, 2)}\n`);
 
     if (dryRun) {
@@ -568,9 +813,15 @@ async function cmdCreateWorkItem(args) {
     }
 
     const result = await executeTool('create_work_item', createPayload);
+    const created = parseToolTextResult(result);
+    const workItemUrl = buildProjexWorkItemUrl(project.id, category, created?.id);
     console.log(JSON.stringify(result, null, 2));
+    if (workItemUrl) {
+      console.log(`\n工作项链接: ${workItemUrl}`);
+    }
   } catch (e) {
     console.error(`创建工作项失败: ${e.message}`);
+    process.exitCode = 1;
   }
 }
 
@@ -651,7 +902,27 @@ async function main() {
   }
 }
 
-main().catch(e => {
-  console.error(`错误: ${e.message}`);
-  process.exit(1);
-});
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+export {
+  buildProjexWorkItemUrl,
+  normalizeCustomFieldValues,
+  parseDevopsResource,
+  selectExactMemberMatch,
+  selectExactProjectMatch,
+  selectWorkItemType
+};
+
+if (isDirectExecution()) {
+  main().catch(e => {
+    console.error(`错误: ${e.message}`);
+    process.exit(1);
+  });
+}

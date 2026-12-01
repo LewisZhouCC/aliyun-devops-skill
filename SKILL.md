@@ -26,13 +26,14 @@ export YUNXIAO_REGION_DEFAULT_ORG_ID="default"
 
 CLI 位置：
 
+- Antigravity / 通用共享目录：`$HOME/.agents/skills/aliyun-devops/scripts/yunxiao-cli/index.mjs`
 - Claude Code：`${CLAUDE_SKILL_DIR}/scripts/yunxiao-cli/index.mjs`
 - Codex：`${CODEX_HOME:-$HOME/.codex}/skills/aliyun-devops/scripts/yunxiao-cli/index.mjs`
 
 示例命令里先设置一个兼容变量：
 
 ```bash
-ALIYUN_DEVOPS_SKILL_DIR="${CLAUDE_SKILL_DIR:-${CODEX_HOME:-$HOME/.codex}/skills/aliyun-devops}"
+ALIYUN_DEVOPS_SKILL_DIR="${CLAUDE_SKILL_DIR:-${HOME}/.agents/skills/aliyun-devops}"
 ```
 
 ### 快速查询命令
@@ -92,12 +93,16 @@ node "$ALIYUN_DEVOPS_SKILL_DIR/scripts/yunxiao-cli/index.mjs" api GET /oapi/v1/o
 node "$ALIYUN_DEVOPS_SKILL_DIR/scripts/yunxiao-cli/index.mjs" api POST /endpoint --data '{"key":"value"}'
 node "$ALIYUN_DEVOPS_SKILL_DIR/scripts/yunxiao-cli/index.mjs" api POST /endpoint --data @/tmp/payload.json
 
-# 从 Projex 项目链接直接创建工作项（推荐用于 issue / task）
+# 从 Projex 项目链接或项目名直接创建工作项（推荐用于 Req / Task / Bug）
 cat >/tmp/workitem.json <<'EOF'
 {
   "subject": "示例工作项标题",
-  "category": "Task",
-  "assignedTo": "<user-id>",
+  "category": "Req",
+  "workitemTypeName": "技术类需求",
+  "assignedToName": "<member-name>",
+  "customFieldValues": {
+    "priority": "高"
+  },
   "formatType": "MARKDOWN",
   "description": "## 背景\n\n这里写多行 Markdown。"
 }
@@ -127,13 +132,15 @@ Run 状态反复调用会展开 stage/job 参数的 `get_latest_pipeline_run` �
 
 补充：
 
-- 创建 Projex 工作项时，优先使用 `create-work-item`
+- 创建 Projex 工作项时，优先使用 `create-work-item`（一站式完成解析、校验与输出链接，无需手工串调 4～5 个查询命令）
 - 这个命令会自动：
-  - 从项目链接解析 `projectId`
+  - 从项目链接、`projectId` 或唯一精确匹配的项目名 / 项目代号（`customCode`）解析 `projectId`
   - 从当前 token 解析 `organizationId`
-  - 按 `category` 自动查 `workitemTypeId`
-- 默认 `category=Task`
-- 如果 payload 已显式给出 `workitemTypeId`，则跳过类型自动解析
+  - 按 `category`（如 `Req` / `Task` / `Bug`）和可选 `workitemTypeName`（如 `"技术类需求"` / `"产品类需求"`）自动查 `workitemTypeId`
+  - 当传 `assignedToName` 且未传 `assignedTo` 时，自动按组织成员唯一精确姓名解析 `userId`
+  - 自动读取该工作项类型的字段配置：支持 `customFieldValues` 直接写展示名（如 `{"priority":"高"}` 自动转为选项 `id`），并为未传的必填自定义字段自动补 `defaultValue`
+  - 创建成功后自动输出 Projex 工作项直达链接（`https://devops.aliyun.com/projex/project/<project-id>/<req|task|bug>/<workitem-id>`）
+- 默认 `category=Task`；如果 payload 已显式给出 `workitemTypeId`，则跳过类型自动解析
 
 ## 术语路由
 
@@ -144,7 +151,8 @@ Run 状态反复调用会展开 stage/job 参数的 `get_latest_pipeline_run` �
 
 用户经常会混着说“云效 / Codeup / 项目管理”。不要按词面硬判，优先看链接归属：
 
-- `https://devops.aliyun.com/projex/project/...` → Projex 项目管理
+- `https://devops.aliyun.com/projex/project/<project-id>` → Projex 项目
+- `https://devops.aliyun.com/projex/project/<project-id>/<req|task|bug|workitem>/<workitem-id>` 或 `.../projex/workitem/<workitem-id>` → Projex 工作项（`inspect` 可直接解析）
 - `.../codeup/.../repositories/...` → Codeup 代码管理
 - `.../flow/.../pipelines/...` → Flow 流水线
 
@@ -177,27 +185,24 @@ Run 状态反复调用会展开 stage/job 参数的 `get_latest_pipeline_run` �
 ## 工作项常见坑
 
 1. 下游同步或自动化系统可能只扫描部分工作项类型，例如 `Task` 和 `Bug`；但云效项目本身可能还支持 `Req`、`Online Fault` 等更多类型。不要默认所有类型都会被下游系统自动处理。
-2. 查询工作项类型时：
-   - `list_work_item_types` 需要 `projectId`
-   - 并且很多项目还要求显式传 `category`（如 `Task` / `Bug`）
-3. 创建工作项时：
-   - `create_work_item` 使用 `spaceId`
-   - 但某些后续查询接口使用的是 `projectId`
-   - 两者在很多项目里值可能相同，但语义上不要混用
-4. 创建 `Bug` 时，很多项目会要求额外必填字段，例如“严重程度”；如果接口提示字段不能为空，不要硬猜，优先先查项目字段配置或现有工作项样例。
-5. `create_work_item` 走公开 OpenAPI 时，`customFieldValues` 需要传 **object**，不是前端页面常见的 `fieldValueList` 数组。
-   - 正确示例：
-     - `{\"priority\":\"<option-id>\",\"seriousLevel\":\"<option-id>\"}`
-   - 常见排查顺序：
-     1. `list_work_item_types` 确认当前项目的 `Bug` 类型 ID
-     2. `get_work_item_type_field_config` 确认哪些字段 `required=true`
-     3. 从字段配置里的 `options[].id` 取合法值，不要直接猜
+2. 查询工作项类型与需求子类型区分：
+   - `list_work_item_types` 需要 `projectId`，并且通常要求显式传 `category`（如 `Req` / `Task` / `Bug`）
+   - 在很多项目里，`category="Req"` 同时包含「产品类需求」（`defaultType=true`）和「技术类需求」（`defaultType=false`）；架构、安全、接口重构等技术需求若只传 `category="Req"` 会默认落成产品类需求，应配合 `workitemTypeName: "技术类需求"` 或显式传 `workitemTypeId`
+3. 列表类接口顶层返回结构与成员字段：
+   - `search_projects`、`search_organization_members`、`search_workitems`、`list_work_item_types`、`get_work_item_type_field_config` 解包 `.content[].text | fromjson` 后，**顶层通常是直接的 JSON 数组 `[...]`**，不是 `{items:[...]}` 或 `{fields:[...]}`；用 `jq` 解析时不要直接索引 `.fields` / `.items`，先判断 `if type == "array"`
+   - `search_organization_members` 返回项中用户 ID 在 `.userId`，真实姓名优先取 `.name`（`.memberName` 与 `.nickName` 常为 `null`）
+4. 创建工作项时：
+   - `create_work_item` 使用 `spaceId`，但某些查询接口（如 `list_work_item_types`、`get_work_item_type_field_config`）使用的是 `projectId`；两者值相同但参数名不同
+5. 字段配置 `.id` 与 `customFieldValues` 读写不对称：
+   - `create_work_item` 走公开 OpenAPI 时，`customFieldValues` 写入传 **object**（如 `{"priority":"<option-id>"}`），而 `get_work_item` 回读时返回的 `customFieldValues` 是 **array**（`[{"fieldId":"priority","values":[{"identifier":"<option-id>","displayValue":"高"}]}]`）
+   - `get_work_item_type_field_config` 返回项中，用于写入 `customFieldValues` 的键名看 **`.id`**（如 `"id":"priority"`），而 `.identifier` 常为 `null`；其中 `type="NativeField"`（如 `subject`、`assignedTo`）传顶层参数，非 `NativeField` 的必填项（如 `priority`、`seriousLevel`）传 `customFieldValues`
+   - 使用 `yunxiao create-work-item` 子命令时，可直接传 `{"priority":"高"}`（自动映射为 `options[].id`，未传时自动填 `defaultValue`）；若直调 `call create_work_item` 则必须先查 `options[].id`
 6. 创建工作项或评论时，如果 `description` / `content` 是长 Markdown、多段中文、带反引号或引号，优先使用 `@json文件` 传参，不要把整段正文直接塞进 shell 单引号里。
 7. 当 `call` 封装的参数名或行为与真实 API 不一致时，优先改用 `api` 直调并记录差异。
-8. `create-work-item` 的 payload 至少需要：
-   - `subject`
-   - 可选 `category`：默认 `Task`，也可传 `Bug`
-   - 其他字段（如 `assignedTo`、`description`、`formatType`、`customFieldValues`）会透传给 `create_work_item`
+8. `create-work-item` 的 payload 支持：
+   - 必填：`subject`
+   - 可选路由字段：`category`（默认 `Task`，可传 `Req` / `Bug`）、`workitemTypeName`（如 `"技术类需求"`）、`assignedToName`（组织内唯一姓名自动转 `assignedTo`）
+   - 其他字段（如 `assignedTo`、`description`、`formatType`、`customFieldValues`、`parentId`）校验规范化后透传给 `create_work_item`
 9. 创建父子关系：
    - 新建子工作项时，优先在 `create_work_item` 里直接传 `parentId`
    - 已存在工作项需要补父子关系时，使用 `create_work_item_relation_record`
