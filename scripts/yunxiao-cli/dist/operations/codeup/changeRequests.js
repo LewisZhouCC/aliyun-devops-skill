@@ -254,3 +254,32 @@ export async function closeChangeRequestFunc(organizationId, repositoryId, local
     });
     return CloseChangeRequestResponseSchema.parse(response);
 }
+/**
+ * 合并处于待合并状态的合并请求
+ *
+ * @param organizationId 组织ID；中心版使用，Region版忽略
+ * @param repositoryId 代码库数字ID或完整路径
+ * @param localId 合并请求局部ID
+ * @param mergeType 合并方式，默认 'no-fast-forward'
+ * @param mergeMessage 自定义合并提交信息（可选）
+ * @param removeSourceBranch 合并后是否删除源分支，默认 false
+ */
+export async function mergeChangeRequestFunc(organizationId, repositoryId, localId, mergeType = "no-fast-forward", mergeMessage, removeSourceBranch = false) {
+    const finalOrgId = await resolveOrganizationId(organizationId);
+    const encodedRepoId = handleRepositoryIdEncoding(repositoryId);
+    const url = isRegionEdition()
+        ? `/oapi/v1/codeup/repositories/${encodedRepoId}/changeRequests/${localId}/merge`
+        : `/oapi/v1/codeup/organizations/${finalOrgId}/repositories/${encodedRepoId}/changeRequests/${localId}/merge`;
+    const payload = {
+        mergeType,
+        removeSourceBranch,
+    };
+    if (mergeMessage !== undefined) {
+        payload.mergeMessage = mergeMessage;
+    }
+    const response = await yunxiaoRequest(url, {
+        method: "POST",
+        body: payload,
+    });
+    return ChangeRequestSchema.parse(response);
+}

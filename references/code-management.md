@@ -181,6 +181,22 @@ Region 版：
 POST /oapi/v1/codeup/repositories/{repositoryId}/changeRequests/{localId}/close
 ```
 
+### 合并合并请求
+
+先使用 `get_change_request` 复核目标分支、源提交、冲突状态和卡点状态；仅当用户明确授权合并时，调用原生工具：
+
+```bash
+node "$ALIYUN_DEVOPS_SKILL_DIR/scripts/yunxiao-cli/index.mjs" call merge_change_request '{
+  "organizationId": "<organization-id>",
+  "repositoryId": "<repository-id-or-encoded-full-path>",
+  "localId": "<mr-local-id>",
+  "mergeType": "no-fast-forward",
+  "removeSourceBranch": true
+}'
+```
+
+支持中心版与 Region 版自动路由（`POST .../changeRequests/{localId}/merge`），支持 `mergeType`（`ff-only` / `no-fast-forward` / `squash` / `rebase`）、可选 `mergeMessage` 与 `removeSourceBranch`。
+
 ### 获取合并请求
 ```
 GET /oapi/v1/codeup/organizations/{organizationId}/repositories/{repositoryId}/changeRequests/{localId}

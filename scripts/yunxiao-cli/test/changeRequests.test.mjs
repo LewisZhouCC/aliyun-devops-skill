@@ -1,11 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { closeChangeRequestFunc, createChangeRequestFunc } from '../dist/operations/codeup/changeRequests.js';
+import {
+  closeChangeRequestFunc,
+  createChangeRequestFunc,
+  mergeChangeRequestFunc,
+} from '../dist/operations/codeup/changeRequests.js';
 import {
   CloseChangeRequestResponseSchema,
   CloseChangeRequestSchema,
   CreateChangeRequestSchema,
+  MergeChangeRequestSchema,
 } from '../dist/operations/codeup/types.js';
 import { getAllTools } from '../dist/tool-registry/index.js';
 import { handleToolRequest } from '../dist/tool-handlers/index.js';
@@ -188,4 +193,114 @@ test('close change request schemas reject invalid IDs and invalid responses', ()
     () => CloseChangeRequestResponseSchema.parse({ result: 'true' }),
     /Expected boolean/,
   );
+});
+
+test('merge_change_request is registered and sends central-edition request with defaults', async () => {
+  const previousFetch = globalThis.fetch;
+  const previousToken = process.env.YUNXIAO_ACCESS_TOKEN;
+  const previousBaseUrl = process.env.YUNXIAO_API_BASE_URL;
+  let capturedRequest;
+
+  process.env.YUNXIAO_ACCESS_TOKEN = 'test-token';
+  delete process.env.YUNXIAO_API_BASE_URL;
+  globalThis.fetch = async (url, options) => {
+    capturedRequest = { url, options };
+    return new Response(
+      JSON.stringify({ localId: 140, status: 'MERGED', mergedRevision: '8ce4b4c7' }),
+      {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      },
+    );
+  };
+
+  try {
+    const tool = getAllTools().find(({ name }) => name === 'merge_change_request');
+    assert.ok(tool, 'merge_change_request should be discoverable in the registry');
+    assert.deepEqual(tool.inputSchema.required.sort(), ['localId', 'repositoryId']);
+
+    const handled = await handleToolRequest({
+      params: {
+        name: 'merge_change_request',
+        arguments: {
+          organizationId: 'org-example',
+          repositoryId: 'org-example/nested group/repository',
+          localId: 140,
+          removeSourceBranch: true,
+        },
+      },
+    });
+
+    const parsed = JSON.parse(handled.content[0].text);
+    assert.equal(parsed.status, 'MERGED');
+    assert.equal(parsed.mergedRevision, '8ce4b4c7');
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousToken === undefined) delete process.env.YUNXIAO_ACCESS_TOKEN;
+    else process.env.YUNXIAO_ACCESS_TOKEN = previousToken;
+    if (previousBaseUrl === undefined) delete process.env.YUNXIAO_API_BASE_URL;
+    else process.env.YUNXIAO_API_BASE_URL = previousBaseUrl;
+  }
+
+  assert.equal(
+    capturedRequest.url,
+    'https://openapi-rdc.aliyuncs.com/oapi/v1/codeup/organizations/org-example/repositories/org-example%2Fnested%20group%2Frepository/changeRequests/140/merge',
+  );
+  assert.equal(capturedRequest.options.method, 'POST');
+  assert.deepEqual(JSON.parse(capturedRequest.options.body), {
+    mergeType: 'no-fast-forward',
+    removeSourceBranch: true,
+  });
+});
+
+test('mergeChangeRequestFunc sends Region-edition request with optional mergeMessage', async () => {
+  const previousFetch = globalThis.fetch;
+  const previousToken = process.env.YUNXIAO_ACCESS_TOKEN;
+  const previousBaseUrl = process.env.YUNXIAO_API_BASE_URL;
+  let capturedRequest;
+
+  process.env.YUNXIAO_ACCESS_TOKEN = 'test-token';
+  process.env.YUNXIAO_API_BASE_URL = 'https://yunxiao.example.com';
+  globalThis.fetch = async (url, options) => {
+    capturedRequest = { url, options };
+    return new Response(JSON.stringify({ localId: 9, status: 'MERGED' }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  };
+
+  try {
+    const parsed = MergeChangeRequestSchema.parse({
+      repositoryId: '123456',
+      localId: '9',
+      mergeType: 'squash',
+      mergeMessage: 'squash merge message',
+    });
+    const result = await mergeChangeRequestFunc(
+      parsed.organizationId,
+      parsed.repositoryId,
+      parsed.localId,
+      parsed.mergeType,
+      parsed.mergeMessage,
+      parsed.removeSourceBranch,
+    );
+    assert.equal(result.status, 'MERGED');
+  } finally {
+    globalThis.fetch = previousFetch;
+    if (previousToken === undefined) delete process.env.YUNXIAO_ACCESS_TOKEN;
+    else process.env.YUNXIAO_ACCESS_TOKEN = previousToken;
+    if (previousBaseUrl === undefined) delete process.env.YUNXIAO_API_BASE_URL;
+    else process.env.YUNXIAO_API_BASE_URL = previousBaseUrl;
+  }
+
+  assert.equal(
+    capturedRequest.url,
+    'https://yunxiao.example.com/oapi/v1/codeup/repositories/123456/changeRequests/9/merge',
+  );
+  assert.equal(capturedRequest.options.method, 'POST');
+  assert.deepEqual(JSON.parse(capturedRequest.options.body), {
+    mergeType: 'squash',
+    removeSourceBranch: false,
+    mergeMessage: 'squash merge message',
+  });
 });

@@ -5,7 +5,7 @@ description: 当用户需要查询或操作阿里云云效 DevOps / Yunxiao 资�
 
 # 阿里云 DevOps 技能
 
-本技能提供与阿里云云效平台交互的完整能力，包含 177 个工具。
+本技能提供与阿里云云效平台交互的完整能力，包含 178 个工具。
 
 ## 前置条件
 
@@ -74,6 +74,9 @@ node "$ALIYUN_DEVOPS_SKILL_DIR/scripts/yunxiao-cli/index.mjs" call create_branch
 
 # 关闭尚未合并的 MR（外部状态变更，必须先取得明确授权）
 node "$ALIYUN_DEVOPS_SKILL_DIR/scripts/yunxiao-cli/index.mjs" call close_change_request '{"organizationId":"<organization-id>","repositoryId":"<repository-id>","localId":"<mr-local-id>"}'
+
+# 合并已确认可合入的 MR（外部状态变更，必须先取得明确授权并先用 get_change_request 复核状态）
+node "$ALIYUN_DEVOPS_SKILL_DIR/scripts/yunxiao-cli/index.mjs" call merge_change_request '{"organizationId":"<organization-id>","repositoryId":"<repository-id>","localId":"<mr-local-id>","mergeType":"no-fast-forward","removeSourceBranch":true}'
 
 # 复杂 JSON/Markdown 参数建议写入文件后再调用，避免 shell 引号转义问题
 cat >/tmp/workitem.json <<'EOF'
